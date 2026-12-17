@@ -36,8 +36,8 @@ Required arguments
 
 ``--chrom_fa``
    Path to the chromosome FASTA file for your locus of interest
-   (e.g., ``chr1sequence.fasta``).
-   *Required.*
+   (e.g., ``chr1sequence.fasta``). Must not be gzip-compressed (decompress ``.gz`` files first).
+   *Required unless* ``--genome_fa`` *is given.*
 
 ``--locus``
    Genomic locus in format ``chr#:start-end``.
@@ -85,27 +85,39 @@ Off-target analysis
 ~~~~~~~~~~~~~~~~~~~
 
 ``--off-targets``
-   Enable off-target analysis: counts exact matches genome-wide and 1-bp mismatches in the chromosome of interest. Uses Bowtie1.
-   *Flag (no value needed).*
-
-``--download-hg38-index``
-   Download prebuilt hg38 Bowtie indexes (GRCh38_noalt_as) into ``<outdir>/bowtie_index`` and use them automatically.
+   Run off-target analysis with GuideScan2. Adds the columns ``offtargets_0mm`` to ``offtargets_<N>mm``: the number of genome sites that match each guide with 0 to N mismatches, on both strands and across the whole genome (N is set by ``--offtarget-mismatches``).
+   For SpCas9 guides that are 20 nt long with an NGG PAM, a ``specificity`` column is also added. For other enzymes and guide lengths the column is not added.
    *Flag (no value needed).*
 
 ``--genome-index-prefix``
-   Bowtie1 index prefix for the genome FASTA (e.g., ``/path/to/index/hg38_bt1``).
-   If missing or index files are not found, EXCAVATE-HT will build it next to this prefix.
+   Prefix of a whole-genome GuideScan2 index (e.g., ``/path/to/index/hg38``).
+   If the index files are not found, EXCAVATE-HT builds the index at this prefix from ``--genome_fa``.
+   *Default:* ``<outdir>/guidescan_index/genome``
 
 ``--genome_fa``
-   Path to the whole genome FASTA file for your organism.
-   Required if building Bowtie indexes from scratch (when not using ``--download-hg38-index`` or ``--genome-index-prefix``).
+   Path to the whole genome FASTA file for your organism. Must not be gzip-compressed (decompress ``.gz`` files first).
+   Used to build the GuideScan2 index if one is not found, and as the source of the chromosome sequence if ``--chrom_fa`` is not given.
 
-``--chrom-index-prefix``
-   Bowtie1 index prefix for the chromosome FASTA (e.g., ``/path/to/index/chr1_bt1``).
-   If missing or index files are not found, EXCAVATE-HT will build it next to this prefix.
+``--offtarget-mismatches``
+   Maximum number of mismatches to count off-targets for.
+   *Default:* ``3``
 
-``--bowtie-threads``
-   Number of threads for Bowtie1. Defaults to ``NSLOTS`` if set (HPC environments), otherwise 4.
+``--offtarget-threads``
+   Number of threads for GuideScan2. Defaults to ``NSLOTS`` if set (HPC environments), otherwise 4.
+
+On-target scoring
+~~~~~~~~~~~~~~~~~
+
+``--on-target``
+   Add Rule Set 3 on-target scores. Only SpCas9 guides that are 20 nt long with an NGG PAM are scored. For other enzymes, a warning is printed and no columns are added.
+   Adds ``rs3_30mer_context`` (the 30 nt sequence that was scored: 4 nt upstream of the guide, the 20-nt guide, the 3-nt PAM and 3 nt downstream) and the score column(s) set by ``--tracr``.
+   Guides too close to the start or end of the sequence to have a full 30 nt context are left blank.
+   *Flag (no value needed).*
+
+``--tracr``
+   tracrRNA scaffold used by the Rule Set 3 model: ``Hsu2013``, ``Chen2013`` or ``both``.
+   With ``both``, there is one score column for each scaffold (``rs3_score_Hsu2013`` and ``rs3_score_Chen2013``).
+   *Default:* ``Hsu2013``
 
 Output options
 ~~~~~~~~~~~~~~

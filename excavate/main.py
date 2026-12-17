@@ -6,6 +6,7 @@ This script runs EXCAVATE-HT, a pipeline that generates guide RNA libraries for 
 
 from . import ap
 from . import offtargets as ot
+from . import ontarget as ont
 import pandas as pd
 from Bio import SeqIO
 from Bio.Seq import Seq
@@ -78,7 +79,7 @@ def add_generate_parser(subparsers):
     
     gen_parser.add_argument("--var_type", type=str, required=True, help="'cell-line' or 'population', with a number and comma-separated if more than one (eg: cell-line,population1,population2)")
         
-    gen_parser.add_argument("--chrom_fa", type=str, required=True, help="path to the chromosome fasta file for your locus of interest (eg: ch1sequence.fasta)")
+    gen_parser.add_argument("--chrom_fa", type=str, required=False, help="path to the chromosome fasta file for your locus of interest (eg: ch1sequence.fasta). Optional if --genome_fa is given.")
                 
     gen_parser.add_argument("--locus", type=str, required=True, help="chr#:start-end")
     
@@ -133,43 +134,49 @@ def add_generate_parser(subparsers):
     gen_parser.add_argument(
         "--off-targets",
         action="store_true",
-        help="Run off-target analysis: exact matches across genome and 1-bp mismatches in chromosome. Uses Bowtie1.",
-    )
-
-    gen_parser.add_argument(
-        "--download-hg38-index",
-        action="store_true",
-        help="Download prebuilt hg38 Bowtie indexes (GRCh38_noalt_as) into outdir/bowtie_index and use them.",
+        help="Run off-target analysis with GuideScan2: counts of genome sites at 0..N mismatches for every guide.",
     )
 
     gen_parser.add_argument(
         "--genome-index-prefix",
         type=str,
         default=None,
-        help="Bowtie1 index prefix for the genome FASTA (e.g., /path/to/index/hg38_bt1). "
-            "If missing or index files are not found, EXCAVATE-HT will build it next to this prefix.",
+        help="Whole-genome GuideScan2 index prefix (e.g., /path/to/hg38). If the index files are not found, EXCAVATE-HT builds "
+            "it at this prefix from --genome_fa. Defaults to <outdir>/guidescan_index/genome.",
     )
 
     gen_parser.add_argument(
         "--genome_fa", 
         type=str, 
         required=False, 
-        help="path to the whole genome fasta file for your organism"
+        help="path to the whole genome fasta file for your organism. Used to build the GuideScan2 index if needed, and as the sequence source if --chrom_fa is not given."
     )
 
     gen_parser.add_argument(
-        "--chrom-index-prefix",
-        type=str,
-        default=None,
-        help="Bowtie1 index prefix for the chromosome FASTA (e.g., /path/to/index/chr1_bt1). "
-            "If missing or index files are not found, EXCAVATE-HT will build it next to this prefix.",
-    )
-
-    gen_parser.add_argument(
-        "--bowtie-threads",
+        "--offtarget-threads",
         type=int,
         default=None,
-        help="Number of threads for Bowtie1. Defaults to NSLOTS if set (HPC), otherwise 4.",
+        help="Number of threads for GuideScan2. Defaults to NSLOTS if set (HPC), otherwise 4.",
+    )
+
+    gen_parser.add_argument(
+        "--offtarget-mismatches",
+        type=int,
+        default=3,
+        help="Maximum number of mismatches to count off-targets for (default = 3).",
+    )
+
+    gen_parser.add_argument(
+        "--on-target",
+        action="store_true",
+        help="Add Rule Set 3 on-target scores (SpCas9 NGG, 20-nt guides only).",
+    )
+
+    gen_parser.add_argument(
+        "--tracr",
+        choices=["Hsu2013", "Chen2013", "both"],
+        default="Hsu2013",
+        help="tracrRNA scaffold for Rule Set 3 scoring (default = Hsu2013).",
     )
             
     gen_parser.add_argument(
@@ -286,6 +293,24 @@ def load_variant_data(vcf_file, var_type, locus, af_threshold):
 
     return gens_dict
 
+def validate_genome_inputs(args, outdir):
+    """Fail early if we lack a sequence source, or (with --off-targets) an index or a genome fasta to build one."""
+    if not args.chrom_fa and not args.genome_fa:
+        raise ValueError("Provide --chrom_fa or --genome_fa so guides can be designed from a sequence.")
+    for path, flag in ((args.chrom_fa, "--chrom_fa"), (args.genome_fa, "--genome_fa")):
+        if path and not os.path.exists(path):
+            raise FileNotFoundError(f"{flag} file '{path}' does not exist.")
+        if path and path.lower().endswith(".gz"):
+            raise ValueError(f"{flag} file '{path}' is gzip-compressed. Decompress it first (e.g. gunzip '{path}').")
+    if args.off_targets:
+        index_prefix = args.genome_index_prefix or str(Path(outdir) / "guidescan_index" / "genome")
+        if not ot.guidescan_index_exists(index_prefix) and not args.genome_fa:
+            raise ValueError(
+                f"No GuideScan2 index found at '{index_prefix}'. Provide --genome_fa to build one, "
+                "or --genome-index-prefix pointing to an existing index."
+            )
+
+
 def run_off_targets(
     args,
     all_guides_unique,
@@ -293,27 +318,12 @@ def run_off_targets(
     cas_obj,
     outdir,
     chrom_name,
-    chrom_fasta_path,
+    chrom_length,
 ):
     """
-    Run Bowtie1-based off-target analysis.
+    Run GuideScan2-based off-target analysis.
 
-    Parameters
-    ----------
-    args : argparse.Namespace
-        Must include: off_targets, genome_index_prefix, chrom_index_prefix, bowtie_threads
-        Optional: no_index_build (if you add it)
-    all_guides_unique : pd.DataFrame (or your guide table type)
-    genome_fa : str | Path
-        Path to genome FASTA (used for index auto-build if enabled)
-    cas_obj : object
-        Your CasParameters/whatever ot.add_bowtie_offtargets expects
-    outdir : str | Path
-        Output directory for caching indexes/tmp files
-    chrom_name : str
-        e.g. "chr1"
-    chrom_fasta_path : str | Path
-        Path to chromosome FASTA (used for index auto-build if enabled)
+    Adds offtargets_0mm..offtargets_<N>mm (and specificity for 20-nt SpCas9 guides) to the guide table.
     """
 
     def _default_threads(user_threads: int | None) -> int:
@@ -336,40 +346,27 @@ def run_off_targets(
         "Tip: on HPC, submit as a job; on laptop, prevent sleep / power loss."
     )
 
-    # Threads
-    threads = _default_threads(getattr(args, "bowtie_threads", None))
+    threads = _default_threads(getattr(args, "offtarget_threads", None))
 
-    # Decide index prefixes (defaults into outdir so we can write/cache)
-    if args.download_hg38_index:
-        genome_index_prefix = ot.download_hg38_bt2(outdir)
-    elif getattr(args, "genome_index_prefix", None) is None:
-        genome_index_prefix = str(outdir / "bowtie_index" / "genome_bt1")
+    if getattr(args, "genome_index_prefix", None) is None:
+        index_prefix = str(outdir / "guidescan_index" / "genome")
     else:
-        genome_index_prefix = str(args.genome_index_prefix)
-
-    if getattr(args, "chrom_index_prefix", None) is None:
-        chr_index_prefix = str(outdir / "bowtie_index" / f"{chrom_name}_bt1")
-    else:
-        chr_index_prefix = str(args.chrom_index_prefix)
+        index_prefix = str(args.genome_index_prefix)
 
     # tmp directory
     tmp_dir = outdir / "tmp_offtargets"
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        all_guides_final = ot.add_bowtie_offtargets(
+        ot.ensure_guidescan_index(genome_fa, index_prefix)
+        ot.check_assembly_matches(index_prefix, chrom_name, chrom_length)
+        all_guides_final = ot.add_guidescan_offtargets(
             all_guides_unique,
             cas_obj,
-            genome_index_prefix=genome_index_prefix,
-            chr_index_prefix=chr_index_prefix,
-            ensure_index=True,
-            genome_fasta_for_autobuild=str(genome_fa),
-            chr_fasta_for_autobuild=str(chrom_fasta_path),
-            threads_genome=threads,
-            threads_chr=threads,
+            index_prefix,
+            mismatches=args.offtarget_mismatches,
+            threads=threads,
             tmp_dir=str(tmp_dir),
-            exact_col="exact_matches_in_genome",
-            mm1_col=f"1bp_mismatch_matches_in_{chrom_name}",
         )
         print("Off-target analysis completed!")
         return all_guides_final
@@ -412,6 +409,9 @@ def run_generate(args):
         raise ValueError("Locus format must be chr:start-end")
     start = int(region_match.group(1))
     end = int(region_match.group(2))
+    locus_name = locus.replace(':', '_')
+
+    validate_genome_inputs(args, outdir)
 
     af_threshold = args.af_threshold
     
@@ -421,14 +421,14 @@ def run_generate(args):
 
     # Make chr Seq object using chr fasta - this is not in a function, shoud it be? maybe
     
-    fa_file = args.chrom_fa
-    if not os.path.exists(fa_file):
-        raise FileNotFoundError(f"Chromosome fasta file '{fa_file}' does not exist.")
-    else:
-        try:
+    fa_file = args.chrom_fa or args.genome_fa
+    try:
+        if args.chrom_fa:
             chseq = ap.makeseq(fa_file)
-        except Exception as e:
-            raise RuntimeError(f"Failed to load chromosome sequence from file {fa_file}: {e}")
+        else:
+            chseq = ap.makeseq_from_genome(fa_file, locus.split(':')[0])
+    except Exception as e:
+        raise RuntimeError(f"Failed to load chromosome sequence from file {fa_file}: {e}")
     print(f'Loaded chromosome sequence from {fa_file}')
 
     # Create allelic sequences for each VCF file, with each of the present versions of the SNPs
@@ -459,7 +459,7 @@ def run_generate(args):
     guides_dict = {}
     for i in seq_dict:
         key = f"{i}_guides"
-        guides_dict[key] = ap.find_guides(gens_dict[str(i)[:-12]], seq_dict[i], cas_obj, max_snppos_in_protospacer, guide_length)
+        guides_dict[key] = ap.find_guides(gens_dict[str(i)[:-12]], seq_dict[i], cas_obj, max_snppos_in_protospacer, guide_length, context=args.on_target)
 
     # save individual guides dfs in separate folder in output directory if --per-vcf included
     if args.per_vcf:
@@ -482,16 +482,7 @@ def run_generate(args):
     if args.off_targets:
         print("Preparing to run off-targets analysis...")
 
-        chrom_fasta_path = args.chrom_fa
-        chrom_name = ot.chrom_name_from_fasta(chrom_fasta_path)
-
-        if args.genome_fa:
-            if not os.path.exists(genome_fa):
-                raise FileNotFoundError(f"Whole genome fasta file '{genome_fa}' does not exist.")
-            else:
-                genome_fa = args.genome_fa
-        else:
-            genome_fa = None
+        genome_fa = args.genome_fa
 
         all_guides_final = run_off_targets(
             args=args,
@@ -499,23 +490,27 @@ def run_generate(args):
             genome_fa=genome_fa,
             cas_obj=cas_obj,
             outdir=outdir,
-            chrom_name=chrom_name,
-            chrom_fasta_path=chrom_fasta_path,
+            chrom_name=locus.split(':')[0],
+            chrom_length=len(chseq),
         )
 
     else:
         all_guides_final = all_guides_unique
+
+    if args.on_target:
+        all_guides_final = ont.add_rs3_scores(all_guides_final, cas_obj, args.tracr)
+
     # Save final all_guides_unique df with or without off-targets analysis in outdir
     
     # make sure outdir exists (although we already did this above, can maybe remove)
     os.makedirs(outdir, exist_ok=True)
 
     # save all_guides df in output directory as a csv file, and bed file for viewing in a genome browser
-    all_guides_final_output = os.path.join(outdir, f"{locus}_gRNA.csv")
+    all_guides_final_output = os.path.join(outdir, f"{locus_name}_gRNA.csv")
     all_guides_final.to_csv(all_guides_final_output, index=False)
 
     all_guides_final_bed = ap.output_bed_format(all_guides_final)
-    all_guides_final_bed_output = os.path.join(outdir, f"{locus}_gRNA_viewing.bed")
+    all_guides_final_bed_output = os.path.join(outdir, f"{locus_name}_gRNA_viewing.bed")
     all_guides_final_bed.to_csv(all_guides_final_bed_output, sep='\t', header=False, index=False)
 
     print(f'Combined and annotated single-gRNA library saved in {outdir}')
@@ -553,19 +548,19 @@ def run_generate(args):
             all_guides_allele2 = split_list[1]
             
             #save allele 1 csv and bed files
-            all_guides_allele1_output = os.path.join(outdir, f"{locus}_gRNA_allele1.csv")
+            all_guides_allele1_output = os.path.join(outdir, f"{locus_name}_gRNA_allele1.csv")
             all_guides_allele1.to_csv(all_guides_allele1_output, index=False)
             
             all_guides_allele1_bed = ap.output_bed_format(all_guides_allele1)
-            all_guides_allele1_bed_output = os.path.join(outdir, f"{locus}_gRNA_allele1_viewing.bed")
+            all_guides_allele1_bed_output = os.path.join(outdir, f"{locus_name}_gRNA_allele1_viewing.bed")
             all_guides_allele1_bed.to_csv(all_guides_allele1_bed_output, sep='\t', header=False, index=False)
 
             #save allele 2 csv and bed files
-            all_guides_allele2_output = os.path.join(outdir, f"{locus}_gRNA_allele2.csv")
+            all_guides_allele2_output = os.path.join(outdir, f"{locus_name}_gRNA_allele2.csv")
             all_guides_allele2.to_csv(all_guides_allele2_output, index=False)
 
             all_guides_allele2_bed = ap.output_bed_format(all_guides_allele2)
-            all_guides_allele2_bed_output = os.path.join(outdir, f"{locus}_gRNA_allele2_viewing.bed")
+            all_guides_allele2_bed_output = os.path.join(outdir, f"{locus_name}_gRNA_allele2_viewing.bed")
             all_guides_allele2_bed.to_csv(all_guides_allele2_bed_output, sep='\t', header=False, index=False)
 
             print(f'Single-gRNA library split by phasing, saved in {outdir}')
@@ -578,8 +573,8 @@ def run_generate(args):
             all_guides_allele1_paired = apply_pairing(all_guides_allele1, args.pairing_method, fixed_points_list)
             all_guides_allele2_paired = apply_pairing(all_guides_allele2, args.pairing_method, fixed_points_list)
 
-            all_guides_allele1_paired_output = os.path.join(outdir, f"{locus}_gRNA_allele1_paired.csv")
-            all_guides_allele2_paired_output = os.path.join(outdir, f"{locus}_gRNA_allele2_paired.csv")
+            all_guides_allele1_paired_output = os.path.join(outdir, f"{locus_name}_gRNA_allele1_paired.csv")
+            all_guides_allele2_paired_output = os.path.join(outdir, f"{locus_name}_gRNA_allele2_paired.csv")
 
             all_guides_allele1_paired.to_csv(all_guides_allele1_paired_output, index=False)
             all_guides_allele2_paired.to_csv(all_guides_allele2_paired_output, index=False)
@@ -591,7 +586,7 @@ def run_generate(args):
         if args.pairing_method:
             all_guides_paired = apply_pairing(all_guides_final, args.pairing_method, fixed_points_list)
             
-            all_guides_paired_output = os.path.join(outdir, f"{locus}_gRNA_paired.csv")
+            all_guides_paired_output = os.path.join(outdir, f"{locus_name}_gRNA_paired.csv")
             all_guides_paired.to_csv(all_guides_paired_output, index=False)
 
             print(f'Paired dual-guide library saved in {outdir}')
@@ -599,12 +594,15 @@ def run_generate(args):
     # Generate summary table if --summary enabled
 
     if args.summary:
+        all_snps = pd.concat(gens_dict.values(), ignore_index=True)
+        snplist = pd.DataFrame({'rsID': all_snps['snp_id'], 'SNP position': all_snps['pos'],
+                                'alt allele frequency': all_snps['alt AF'] if 'alt AF' in all_snps else 'N/A'})
         if args.split_phased:
-            all_guides_allele1_summary = ap.targetable_vars(all_guides_allele1)
-            all_guides_allele2_summary = ap.targetable_vars(all_guides_allele2)
+            all_guides_allele1_summary = ap.targetable_vars(all_guides_allele1, snplist)
+            all_guides_allele2_summary = ap.targetable_vars(all_guides_allele2, snplist)
 
-            all_guides_allele1_summary_output = os.path.join(outdir, f"{locus}_gRNA_allele1_summary.csv")
-            all_guides_allele2_summary_output = os.path.join(outdir, f"{locus}_gRNA_allele2_summary.csv")
+            all_guides_allele1_summary_output = os.path.join(outdir, f"{locus_name}_gRNA_allele1_summary.csv")
+            all_guides_allele2_summary_output = os.path.join(outdir, f"{locus_name}_gRNA_allele2_summary.csv")
 
             all_guides_allele1_summary.to_csv(all_guides_allele1_summary_output, index=False)
             all_guides_allele2_summary.to_csv(all_guides_allele2_summary_output, index=False)
@@ -612,9 +610,9 @@ def run_generate(args):
             print('Summary tables saved')
             
         else:
-            all_guides_summary = ap.targetable_vars(all_guides_final)
+            all_guides_summary = ap.targetable_vars(all_guides_final, snplist)
             
-            all_guides_summary_output = os.path.join(outdir, f"{locus}_gRNA_summary.csv")
+            all_guides_summary_output = os.path.join(outdir, f"{locus_name}_gRNA_summary.csv")
             all_guides_summary.to_csv(all_guides_summary_output, index=False)
             
             print('Summary table saved')
@@ -681,14 +679,14 @@ def main():
     """Main entry point for the gRNA pipeline"""
     parser = argparse.ArgumentParser(
         description="EXCAVATE-HT: a pipeline to identify targetable genomic variants and generate allele-specific single and paired-gRNA libraries",
-        prog="excavate"
+        prog="excavate-ht"
     )
     
     # Add version argument
     parser.add_argument(
         "--version", 
         action="version", 
-        version="%(prog)s 1.0.0"
+        version="%(prog)s 1.1.0"
     )
     
     # Create subparsers

@@ -2,10 +2,9 @@ name: excavate-ht
 channels:
   - conda-forge
   - bioconda
-  - defaults
 dependencies:
   - python>=3.9,<3.13
-  - bowtie>=1.2.3
+  - guidescan
   - bedtools
   - bcftools
   - pandas
@@ -13,4 +12,7 @@ dependencies:
   - biopython
   - regex
   - pyfaidx
+  - lightgbm
   - pip
+  - pip:
+      - seqfold>=0.9,<1

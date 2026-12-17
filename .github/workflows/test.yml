@@ -36,5 +36,8 @@ jobs:
       - name: Run core-function unit tests
         run: pytest tests/test_core_functions.py -v
 
-      - name: Run bowtie toy test
-        run: pytest tests/test_bowtie_toy.py -v
+      - name: Run GuideScan2 toy test
+        run: pytest tests/test_guidescan_toy.py -v
+
+      - name: Run RS3 on-target test
+        run: pytest tests/test_ontarget.py -v

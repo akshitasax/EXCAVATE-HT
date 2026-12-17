@@ -89,7 +89,7 @@ git clone https://github.com/akshitasax/EXCAVATE-HT.git
 cd EXCAVATE-HT
 ```
 
-### Create and activate the excavate conda environment
+### Create and activate the excavate-ht conda environment
 
 The repository includes an `environment.yml` file that specifies all required dependencies. Use it to create a dedicated conda environment:
 
@@ -102,10 +102,10 @@ The repository includes an `environment.yml` file that specifies all required de
 2. Activate the environment:
 
    ```bash
-   conda activate excavate
+   conda activate excavate-ht
    ```
 
-3. Your terminal prompt should now show `(excavate)` instead of `(base)`, indicating the environment is active.
+3. Your terminal prompt should now show `(excavate-ht)` instead of `(base)`, indicating the environment is active.
 
 **The environment includes:**
 
@@ -116,15 +116,17 @@ Python dependencies:
 - biopython
 - regex
 - pyfaidx
+- lightgbm
+- seqfold
 
 External tools:
 - bedtools
 - bcftools
-- bowtie >= 1.2.3
+- guidescan (GuideScan2, for off-target analysis)
 
 ### Install EXCAVATE-HT
 
-With the excavate environment activated, install EXCAVATE-HT in editable mode:
+With the excavate-ht environment activated, install EXCAVATE-HT in editable mode:
 
 ```bash
 pip install -e .
@@ -218,159 +220,122 @@ For parameter descriptions and usage examples, see the full documentation.
 
 ## Off-Targets Analysis Setup
 
-EXCAVATE-HT performs off-target analysis using Bowtie to identify:
+`--off-targets` uses GuideScan2 to count, for each guide, the genome sites that match it with 0, 1, 2 and 3 mismatches, on both strands and across the whole genome. The counts are written to the columns `offtargets_0mm` to `offtargets_3mm`. Use `--offtarget-mismatches` to change the maximum number of mismatches. A guide that matches the reference genome counts its own site at 0 mismatches.
 
-- Exact genome-wide matches
-- 1-bp mismatches on a target chromosome
+For SpCas9 guides that are 20 nt long with an NGG PAM, EXCAVATE-HT also adds the GuideScan2 `specificity` score. For other enzymes and guide lengths the column is not added.
 
-You have three options for providing genome reference data:
+GuideScan2 needs a genome index. You can use an index you already have, or have EXCAVATE-HT build one from a genome FASTA.
 
-1. Use prebuilt hg38 Bowtie indexes (recommended)
-2. Provide your own existing Bowtie indexes
-3. Provide a genome FASTA file and let EXCAVATE-HT build indexes automatically
+### Which genome FASTA to use
 
-### Option 1: Automatically download hg38 indexes (Recommended)
+We recommend the NCBI GRCh38 no-ALT analysis set:
 
-EXCAVATE-HT can download official prebuilt GRCh38 ("hg38 no-alt") Bowtie indexes for you.
+https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/001/405/GCA_000001405.15_GRCh38/seqs_for_alignment_pipelines.ucsc_ids/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz
 
-Simply add the following flags to your command:
+It contains the chromosomes, the mitochondrial genome and the unlocalized and unplaced scaffolds, but no ALT contigs. ALT contigs duplicate parts of the primary chromosomes, so they can add extra off-target sites. Chromosome names are in the `chr1` style (for example `chr19`). According to NCBI's [README](https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/001/405/GCA_000001405.15_GRCh38/seqs_for_alignment_pipelines.ucsc_ids/README_analysis_sets.txt) for this file, it also includes an EBV sequence and hard-masks some duplicated regions.
+
+GENCODE's GRCh38 primary assembly is another source:
+
+https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/latest_release/GRCh38.primary_assembly.genome.fa.gz
+
+It also has no ALT contigs and uses `chr1`-style names, and it has no EBV sequence. The link points to GENCODE's latest release, so the file changes when a new release comes out.
+
+Both downloads are gzip-compressed. Decompress them before use, because neither EXCAVATE-HT nor GuideScan2 can read compressed FASTA files:
 
 ```bash
---off-targets --download-hg38
+gunzip GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz
 ```
+
+This applies to any FASTA you give to `--genome_fa` or `--chrom_fa`.
+
+### Option 1: Use an existing GuideScan2 index
+
+Give the path of the index files without the file extension:
+
+```bash
+--genome-index-prefix /path/to/index/hg38
+```
+
+This prefix should correspond to three files: `hg38.forward`, `hg38.reverse` and `hg38.gs`.
+
+Prebuilt GuideScan2 indices can be downloaded from https://guidescan.com/py/downloads. Put the three index files in one folder and give the file name without the last extension. For example, for the files `GCF_000001405.39_GRCh38.p13_genomic.fna.index.forward`, `.reverse` and `.gs`, use:
+
+```bash
+--genome-index-prefix /path/to/GCF_000001405.39_GRCh38.p13_genomic.fna.index
+```
+
+This hg38 index was built from the full RefSeq GRCh38.p13 FASTA, which includes alternate and patch sequences. Off-target counts for guides in repeated regions can therefore be a little higher than with an index built from the no-ALT genome (Option 2).
 
 **Example:**
 
 ```bash
 excavate-ht generate \
-  --vcf variants.vcf \
+  --vcf population.vcf.gz \
+  --var_type population \
+  --chrom_fa chr1_sequence.fasta \
+  --locus chr1:11975541-12019490 \
+  --cas SpCas9 \
   --off-targets \
-  --download-hg38
+  --genome-index-prefix /path/to/index/hg38 \
+  -o output_results
 ```
 
-**What this does:**
+### Option 2: Build an index from a genome FASTA
 
-- Downloads GRCh38_noalt_as Bowtie indexes (~3–4 GB)
-- Extracts them into: `<outdir>/bowtie_index/`
-- Automatically uses them for alignment
-- Caches them for future runs
-
-> **Note:** No genome FASTA is required for exact genome matching in this mode. This is the easiest way to get started.
-
-**Reusing downloaded genome indexes across projects**
-
-By default, EXCAVATE-HT downloads and caches genome indexes under: <outdir>/bowtie_index/
-
-These indexes are reused automatically for subsequent runs as long as the same output directory is used.
-
-If you would like to reuse the same genome indexes across multiple projects or output directories, you may move the downloaded index files to a central location (for example, a shared data or genomes folder), and then point EXCAVATE-HT to that location using `--genome-index-prefix`.
-
-For example:
-```bash
-mv <outdir>/bowtie_index/GRCh38_noalt_as* /data/genomes/hg38/
-```
-
-Then in future runs:
-```bash
---genome-index-prefix /data/genomes/hg38/GRCh38_noalt_as
-```
-
-This avoids repeated downloads and allows a single set of indexes to be reused across analyses.
-
-EXCAVATE-HT will automatically detect existing `.bt2` or `.ebwt` index files at the specified prefix and will skip rebuilding or downloading when they are present.
-
-### Option 2: Use your own Bowtie index
-
-If you already have Bowtie indexes (either `.ebwt` or `.bt2` format), specify the path to the index prefix:
-
-```bash
---genome-index-prefix /full/path/to/index_prefix
-```
+If no index is found at `--genome-index-prefix`, EXCAVATE-HT builds one from the whole-genome FASTA given with `--genome_fa`. If you leave out `--genome-index-prefix`, the index is built in `<outdir>/guidescan_index/` and reused by later runs with the same output directory.
 
 **Example:**
 
 ```bash
 excavate-ht generate \
-  --vcf variants.vcf \
+  --vcf population.vcf.gz \
+  --var_type population \
+  --chrom_fa chr1_sequence.fasta \
+  --locus chr1:11975541-12019490 \
+  --cas SpCas9 \
   --off-targets \
-  --genome-index-prefix /data/genomes/hg38/GRCh38_noalt_as
+  --genome_fa /path/to/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna \
+  -o output_results
 ```
 
-This prefix should correspond to index files such as:
+## On-Target Scoring
 
-- `GRCh38_noalt_as.1.bt2`
-- `GRCh38_noalt_as.2.bt2`
-- `GRCh38_noalt_as.3.bt2`
-- `GRCh38_noalt_as.4.bt2`
-- (or `.ebwt` equivalents)
+`--on-target` adds Rule Set 3 on-target scores. Higher scores predict more active guides.
 
-EXCAVATE-HT will automatically detect whether `.bt2` or `.ebwt` indexes are present.
+Only SpCas9 guides that are 20 nt long with an NGG PAM are scored. For other enzymes, EXCAVATE-HT prints a warning and adds no columns.
 
-### Option 3: Build indexes from a genome FASTA
+`--tracr` sets the tracrRNA scaffold used by the model: `Hsu2013` (the default), `Chen2013` or `both`. Choose the scaffold that matches the sgRNA backbone in your library. With `both`, you get one score column for each scaffold.
 
-If no indexes are provided, EXCAVATE-HT will build Bowtie indexes automatically from your genome FASTA file:
+**New columns:**
 
-```bash
---genome-fa /path/to/genome.fa
-```
+- `rs3_30mer_context`: the 30 nt sequence that was scored (4 nt upstream of the guide, the 20-nt guide, the 3-nt PAM and 3 nt downstream). It is taken from the allele-specific sequence the guide was designed on, so variants next to the guide are included.
+- `rs3_score_Hsu2013` and/or `rs3_score_Chen2013`: the Rule Set 3 score.
 
-Indexes are created in `<outdir>/bowtie_index/` and reused on subsequent runs.
-
-**Example:**
-
-```bash
-excavate-ht generate \
-  --vcf variants.vcf \
-  --genome-fa genome.fa \
-  --off-targets
-```
-
-### Example Off-target Commands
-
-**Using automatic hg38 download:**
-
-```bash
-excavate-ht generate \
-  --vcf variants.vcf \
-  --off-targets \
-  --download-hg38
-```
-
-**Using existing indexes:**
-
-```bash
-excavate-ht generate \
-  --vcf variants.vcf \
-  --off-targets \
-  --genome-index-prefix /data/hg38/GRCh38_noalt_as
-```
-
-**Building indexes from FASTA:**
-
-```bash
-excavate-ht generate \
-  --vcf variants.vcf \
-  --genome-fa /path/to/hg38.fa \
-  --off-targets
-```
+Guides too close to the start or end of the sequence to have a full 30 nt context are left blank.
 
 ## Notes and Requirements
 
 **Requirements:**
 
-- Bowtie ≥ 1.2.3 is required (automatically checked at runtime)
-- Both Bowtie1 (`.ebwt`) and Bowtie2-format (`.bt2`) indexes are supported
+- GuideScan2 is installed with the conda environment (`guidescan` must be on your PATH).
+- The index must cover the whole genome. An index of a single chromosome still runs, but gives a warning because the counts are not genome-wide.
 
 **Behavior:**
 
-- By default, Bowtie searches both strands; EXCAVATE-HT writes forward queries only to avoid double-counting
-- Indexes are cached under `<outdir>/bowtie_index/` for fast repeat runs
-- For HPC environments, use `--bowtie-threads` to control parallelism
+- Before the search, EXCAVATE-HT compares the index with your chromosome sequence and stops if they look like different assemblies.
+- Use `--offtarget-threads` to set the number of threads. It defaults to `NSLOTS` if that is set (HPC environments), otherwise 4.
 
-**Storage considerations:**
+**Storage and time:**
 
-- Downloaded hg38 indexes require ~3–4 GB of disk space
-- Building indexes from FASTA may take 30–60 minutes depending on genome size and system resources
+- Building an index for a human genome takes about 30 minutes and about 13 GB of memory.
+- `guidescan index` also writes two helper files (`.forward.dna` and `.reverse.dna`) next to the FASTA. Each is about the size of the FASTA.
+
+## Credits
+
+EXCAVATE-HT uses the following published tools. Please cite them if you use the corresponding options.
+
+- Off-target analysis: GuideScan2 (MIT license). Schmidt et al., "Genome-wide CRISPR guide RNA design and specificity analysis with GuideScan2", Genome Biology 26 (2025).
+- On-target scoring: Rule Set 3. DeWeirdt et al., "Accounting for small variations in the tracrRNA sequence improves sgRNA activity predictions for CRISPR screening", Nature Communications 13, 5255 (2022). EXCAVATE-HT runs the Rule Set 3 model from the [rs3](https://github.com/gpp-rnd/rs3) package (Apache-2.0), with feature code adapted from [sglearn](https://github.com/gpp-rnd/sglearn) (MIT), so that it works with current versions of its dependencies. The scores are identical to those from the rs3 package.
 
 
 ## Troubleshooting

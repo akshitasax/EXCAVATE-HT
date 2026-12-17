@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "excavate-ht"
-version = "0.1.0"
+version = "1.1.0"
 description = "A python package for allele-specific CRISPR gRNA library generation."
 keywords = ["crispr", "genomics", "bioinformatics", "gRNA", "variant analysis", "high-throughput screening", "gRNA library", "dual-gRNA"]
 
@@ -29,7 +29,9 @@ dependencies = [
     "pandas",
     "biopython",
     "pyfaidx",
-    "regex"
+    "regex",
+    "lightgbm",
+    "seqfold>=0.9,<1"
 ]
 
 [project.urls]
@@ -43,3 +45,6 @@ excavate-ht = "excavate.main:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
+
+[tool.setuptools.package-data]
+excavate = ["data/*.gz"]

@@ -350,3 +350,27 @@ def test_targetable_vars_snp_without_guides():
     count_col = "no. of guides found (with ref or alt allele)"
     count = summary[summary["SNP position"] == 80][count_col].iloc[0]
     assert count == 0
+
+
+@pytest.mark.parametrize("flag", ["chrom_fa", "genome_fa"])
+def test_compressed_fasta_is_rejected_with_clear_message(tmp_path, flag):
+    """A .gz FASTA (not readable by pyfaidx or GuideScan2) stops the run with an instruction to decompress it."""
+    from types import SimpleNamespace
+    from excavate import main
+    gz = tmp_path / "genome.fa.gz"
+    gz.write_bytes(b"x")
+    args = SimpleNamespace(chrom_fa=None, genome_fa=None, off_targets=False, genome_index_prefix=None)
+    setattr(args, flag, str(gz))
+    with pytest.raises(ValueError, match="gzip-compressed"):
+        main.validate_genome_inputs(args, tmp_path)
+
+
+@pytest.mark.parametrize("name,label", [("chrX", "chrX"), ("X", "chrX")])
+def test_find_guides_labels_any_chromosome_name(name, label):
+    """Non-numeric chromosome names (X, Y, M), with or without the chr prefix, get a chr<name> label."""
+    gens = make_gens_df(50, "A", "T", 0.3, "rs1")
+    gens["chrom"] = name
+    allele1 = ap.getaltseq(gens, CHROM_SEQ, "allele1")
+    guides = ap.find_guides(gens, allele1, ap.SpCas9, 10, 20)
+    assert set(guides["chrom"]) == {label}
+    assert guides["guide ID"].iloc[0].startswith(label + "_")

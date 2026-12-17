@@ -7,9 +7,6 @@ from io import StringIO
 from Bio import SeqIO
 from Bio.Seq import MutableSeq
 from Bio.Seq import Seq
-import multiprocessing as mp
-from pyfaidx import Fasta
-import os
 
 """
 Defining the Cas class. And defininh all functions to create Cas objects, and creating some set Cas objects 
@@ -213,8 +210,29 @@ def makeseq(fa_filename):
         for record in SeqIO.parse(fasta_file, 'fasta'):
             sequence_id = record.id
             sequence = record.seq
-    chseq = record.seq
+    chseq = record.seq.upper()
     return chseq
+
+
+"""
+Pull one chromosome out of a whole-genome fasta (indexed on the fly with pyfaidx), tolerating chr/no-chr naming
+Arguments:
+    genome_fa: path to whole-genome fasta
+    chrom: chromosome name from the locus (eg: chr16)
+Returns:
+    chseq: sequence of the chromosome
+"""
+def makeseq_from_genome(genome_fa, chrom):
+    from pyfaidx import Fasta
+    genome = Fasta(genome_fa)
+    bare = chrom[3:] if chrom.startswith('chr') else chrom
+    for name in (chrom, bare, 'chr' + bare):
+        if name in genome:
+            return Seq(genome[name][:].seq).upper()
+    raise ValueError(
+        f"Chromosome '{chrom}' not found in {genome_fa} (contigs start with: {list(genome.keys())[:5]}). "
+        "Provide the chromosome fasta with --chrom_fa instead."
+    )
 
 
 """
@@ -344,10 +362,11 @@ Arguments:
     cas_obj: Cas object
     max_snp_pos_in_protospacer: maximum SNP position in protospacer
     guide_len: length of guide
+    context: if True (SpCas9 only), add the 30-mer context (4 nt + guide + PAM + 3 nt) for Rule Set 3 scoring
 Returns:
     guides_df: dataframe of guides found
 """
-def find_guides(snplist, sequence, cas_obj, max_snp_pos_in_protospacer, guide_len):
+def find_guides(snplist, sequence, cas_obj, max_snp_pos_in_protospacer, guide_len, context=False):
 
     pam_len = cas_obj.pam_length
     
@@ -403,7 +422,7 @@ def find_guides(snplist, sequence, cas_obj, max_snp_pos_in_protospacer, guide_le
        
         snppos_in_snpregion = guide_len+pam_len-1
     
-        chrom_num = str(re.findall(r'\d+', str(snplist['chrom'][0]))[0])
+        chrom_num = re.sub(r'^chr', '', str(snplist['chrom'][0]))
     
         #find guides on plus strand
         for j in range(len(plus_starts)):
@@ -564,6 +583,13 @@ def find_guides(snplist, sequence, cas_obj, max_snp_pos_in_protospacer, guide_le
         
         })
 
+    if context and cas_obj.name == 'SpCas9': # flanks come from this allelic sequence, in guide orientation; None near the sequence ends
+        rc = lambda x: str(Seq(x).reverse_complement())
+        guides_df['rs3_30mer_context'] = [None if s < 8 or e + 7 > len(sequence) else
+                                (str(sequence[s-5:s-1]) + g + p + str(sequence[e+3:e+6]) if st == '+' else
+                                 rc(str(sequence[e:e+4])) + g + p + rc(str(sequence[s-7:s-4])))
+                                for s, e, st, g, p in zip(start_list, end_list, strand, guidelist, PAMlist)]
+
     return guides_df
 
 
@@ -580,7 +606,7 @@ Returns:
 def all_guides_var_info(gensdict, guidesdf):
     
     guidesdf_copy = guidesdf.copy()
-    new_guidesdf = guidesdf_copy.drop_duplicates()
+    new_guidesdf = guidesdf_copy.drop_duplicates(subset=[c for c in guidesdf_copy.columns if c != 'rs3_30mer_context'])
     new_guidesdf = new_guidesdf.sort_values(by='start')
 
     for key in gensdict:
@@ -606,139 +632,6 @@ def all_guides_var_info(gensdict, guidesdf):
     new_guidesdf["alt allele frequency"] = alt_af_list
 
     return new_guidesdf
-
-
-# OFF-TARGET ANALYSIS FUNCTIONS
-
-"""
-3 functions to count exact matches in the genome for each guide in a guidesdf. Uses multi-processing for supposedly faster execution.
-"""
-genome = None
-cas_obj = None
-
-"""
-Arguments:
-    genome_path: path to the genome fasta file
-    cas_params: Cas object
-Returns:
-    None
-"""
-def init_worker(genome_path, cas_params):
-    global genome, cas_obj
-    genome = Fasta(genome_path)
-    cas_obj = cas_params
-
-"""
-Arguments:
-    guide: guide sequence
-Returns:
-    total: number of exact matches in the genome
-    total_rc: number of exact matches in the genome on the reverse strand
-"""
-def search_pattern(guide):
-    total = 0
-    total_rc = 0
-    rc_guide = str(Seq(guide).reverse_complement())
-
-    # Lookahead for overlapping matches, instead of overlapped=True. Probably can use overlapped=True too
-    if cas_obj.is_three_prime:
-        fwd_pattern = regex.compile(f"(?=({guide}{cas_obj.pam_three_prime}))", regex.IGNORECASE)
-        rev_pattern = regex.compile(f"(?=({cas_obj.pam_five_prime}{rc_guide}))", regex.IGNORECASE)
-    elif cas_obj.is_five_prime:
-        fwd_pattern = regex.compile(f"(?=({cas_obj.pam_five_prime}{guide}))", regex.IGNORECASE)
-        rev_pattern = regex.compile(f"(?=({rc_guide}{cas_obj.pam_three_prime}))", regex.IGNORECASE)
-    else:
-        raise ValueError("pam_orientation not defined")
-
-    for chrom in genome.keys():
-        seq = str(genome[chrom])
-        total += len(fwd_pattern.findall(seq, overlapped=True))
-        total_rc += len(rev_pattern.findall(seq, overlapped=True))
-
-    return total + total_rc
-
-def _default_processes():
-    """
-    Gets appropriate processing units
-    """
-    # 1) SGE allocation (works on Wynton)
-    nslots = os.environ.get("NSLOTS")
-    if nslots and nslots.isdigit():
-        return max(1, int(nslots))
-    # 2) CPU affinity (often respects scheduler cpuset on Linux)
-    try:
-        return max(1, len(os.sched_getaffinity(0)))
-    except Exception:
-        pass
-    # 3) Local fallback
-    return max(1, mp.cpu_count() - 1)
-
-def count_exact_matches(df, genome_fasta_path, cas_parameters, num_processes=None):
-    """
-    Counts exact matches in the genome for each guide in a guidesdf. Uses multi-processing for supposedly faster execution.
-    Arguments:
-        df: dataframe of guides
-        genome_fasta_path: path to the genome fasta file
-        cas_parameters: Cas object
-        num_processes: number of processes to use
-    Returns:
-        df: dataframe of guides with exact matches in the genome annotated
-    """
-    guides = df['gRNA'].tolist()
-    num_processes = num_processes or _default_processes()
-
-    # Start the multiprocessing pool
-    with mp.Pool(
-        processes=num_processes,
-        initializer=init_worker,
-        initargs=(genome_fasta_path, cas_parameters)
-    ) as pool:
-        match_counts = pool.map(search_pattern, guides)
-
-    df["exact matches in genome"] = match_counts
-    return df
-
-
-"""
-Counts 1 bp mismatches for each guide and stores in a new column in the dataframe.
-Arguments:
-    df: dataframe of guides
-    chseq: sequence of the chromosome
-Returns:
-    df: dataframe of guides with 1 bp mismatches in the genome annotated
-"""
-def one_mismatch(df, chseq):
-    counts = []
-
-    for idx in range(len(df)):
-        guide = df['gRNA'].iloc[idx]
-        guide_rc = str(Seq(guide).reverse_complement())
-
-        chseq_str = str(chseq)
-
-        #Generate mismatched guides. Only creates 1 bp mismatched guides, never searches for the exact guide. eg: [^T] means match any character except T 
-        mismatch_guides = [guide[:j] + '[^' + guide[j] + ']' + guide[j+1:] for j in range(len(guide))] 
-        mismatch_guides_rc = [guide_rc[:k] + '[^' + guide_rc[k] + ']' + guide_rc[k+1:] for k in range(len(guide_rc))] #create 1 bp mismatched guide set for reverse complemented guide
-
-        count_per_guide = 0
-
-        #Forward strand matches: guide + NGG
-        for pat in mismatch_guides:
-            regexp = regex.compile(pat + r'[ACGT]GG', regex.IGNORECASE)
-            matches = regexp.findall(chseq_str, overlapped=True)
-            count_per_guide += len(matches)
-
-        #Reverse strand matches: CCN + rc_guide
-        for pat_rc in mismatch_guides_rc:
-            regexp_rc = regex.compile(r'CC[ACGT]' + pat_rc, regex.IGNORECASE)
-            matches_rc = regexp_rc.findall(chseq_str, overlapped=True)
-            count_per_guide += len(matches_rc)
-
-        counts.append(count_per_guide)
-
-    df['1 bp mismatches in ch1'] = counts
-    return df
-
 
 
 # SUMMARY STATS OF THE SINGLE-GUIDE LIBRARY
@@ -836,7 +729,7 @@ def split_phased(clean_guidesdf, phased_vcf, locus):
                 else:
                     phasing_list.append('error')
 
-    filtered_guidesdf['phasing'] = phasing_list #adding phasing column to df
+    filtered_guidesdf.insert(filtered_guidesdf.columns.get_loc('alt allele frequency') + 1, 'phasing', phasing_list) #adding phasing column to df, after the existing columns and before any off-/on-target columns
 
     #using this phasing, splitting the df into two guides dfs of phased guides.
     rows_allele1 = []

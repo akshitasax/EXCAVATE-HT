@@ -5,8 +5,8 @@ Example run: Generating a paired dual-gRNA library
 ==================================================
 
 Generating paired dual-gRNAs targeting heterozygous SNVs in an individual cell-line in the MFN2 locus, for the SpCas9 enzyme, 
-paired via "random" method (all gRNA targeting different SNPs paired together) in the locus. Off-targets enabled,
---download-hg38-index will automatically download required hg38 indexes for off-targets analysis.
+paired via "random" method (all gRNA targeting different SNPs paired together) in the locus. Off-target analysis and
+Rule Set 3 on-target scoring enabled, using an existing GuideScan2 index given by --genome-index-prefix.
 
 .. code-block:: bash
 
@@ -18,7 +18,8 @@ paired via "random" method (all gRNA targeting different SNPs paired together) i
      --cas SpCas9 \
      --pairing-method r \
      --off-targets \
-     --download-hg38-index \
+     --genome-index-prefix /path/to/hg38_index/hg38 \
+     --on-target \
      --summary \
      -o paired_gRNA_output_folder
 
@@ -26,9 +27,9 @@ paired via "random" method (all gRNA targeting different SNPs paired together) i
 Example run: Generating a single-gRNA library, editing it, then pairing to create a dual-gRNA library 
 =====================================================================================================
 
-Generaing single-gRNAs targeting heteroyzgous SNVs in an individual cell-line and common SNPs present
-in the 1000 genomes project, in the MFN2 locus, for a custom 5prime PAM sequence. Off-targets enabled, 
-pre-built genome and chromosome index file prefixes provided using --genome-index-prefix and --chrom-index-prefix flags
+Generating single-gRNAs targeting heterozygous SNVs in an individual cell-line and common SNPs present
+in the 1000 genomes project, in the MFN2 locus, for a custom 5prime PAM sequence. Off-targets enabled,
+using an existing GuideScan2 index given by --genome-index-prefix.
 
 .. code-block:: bash
 
@@ -40,8 +41,7 @@ pre-built genome and chromosome index file prefixes provided using --genome-inde
      --pam-list TRTV \
      --orient 5prime \
      --off-targets \
-     --genome-index-prefix /path/to/hg38genome_index_prefix/genome_bt1 \
-     --chrom-index-prefix /path/to/chrom1_index_prefix/genome_bt1 \
+     --genome-index-prefix /path/to/hg38_index/hg38 \
      --summary \
      -o single_gRNA_output_folder
 
@@ -54,7 +54,7 @@ sgRNA library to create a library of paired dual-gRNA elements, using excavate-h
 .. code-block:: bash
 
    excavate-ht pair \
-     --input-library final_sgRNA_MFN2_library.csv
-     --pairing-method fp\
+     --input-library final_sgRNA_MFN2_library.csv \
+     --pairing-method fp \
      --fixed-points-list 11976861 \
      -o paired_MFN2_library
